@@ -18,7 +18,8 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "string.h"
+#include <string.h>
+#include <stdbool.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -49,9 +50,17 @@ DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 
-#define RX_BUFF_SIZE 26
-uint8_t rx_buff[RX_BUFF_SIZE];
-uint8_t tx_buff[RX_BUFF_SIZE];
+#define PACKET_SIZE 26
+uint8_t rx_data[PACKET_SIZE];
+uint8_t tx_data[PACKET_SIZE];
+volatile bool rx_data_ready = false;
+volatile uint16_t rx_data_size = 0;
+
+uint32_t packets_not_sent = 0;
+uint32_t packets_not_received = 0;
+uint32_t err_ore = 0; // overrun
+uint32_t err_ne = 0; // noise
+uint32_t err_fe = 0; // frame
 
 /* USER CODE END PV */
 
@@ -104,7 +113,7 @@ int main(void)
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_buff, RX_BUFF_SIZE);
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_data, PACKET_SIZE);
   __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
 
   /* USER CODE END 2 */
@@ -113,6 +122,32 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+
+    if (rx_data_ready)
+    {
+      __disable_irq();
+      uint16_t curr_size = rx_data_size;
+      rx_data_ready = false;
+      __enable_irq();
+
+      if (curr_size == PACKET_SIZE && rx_data[0] == 0xEE)
+      {
+        if (HAL_UART_GetState(&huart2) != HAL_UART_STATE_BUSY_TX)
+        {
+          memcpy(tx_data, rx_data, curr_size);
+          tx_data[0] = 0xC8;
+          HAL_UART_Transmit_DMA(&huart2, tx_data, curr_size);
+        } 
+        else
+        {
+          if (packets_not_sent < UINT32_MAX) {
+            packets_not_sent++;
+          }
+        }
+      }
+      HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_data, PACKET_SIZE);
+      __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -302,20 +337,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
   if (huart->Instance == USART2)
   {
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET); // debug
-
-    memcpy(tx_buff, rx_buff, Size);
-    if (Size > 0 && tx_buff[0] == 0xEE)
-    {
-      tx_buff[0] = 0xC8;
-
-      HAL_UART_Transmit_DMA(&huart2, tx_buff, Size);
-
-      HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET); // debug
-    }
-
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_buff, RX_BUFF_SIZE);
-    __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
+    rx_data_size = Size;
+    rx_data_ready = true;
   }
 }
 
@@ -323,8 +346,31 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET); // error indicator
+    if (packets_not_received < UINT32_MAX) {
+      packets_not_received++;
+    }
+
+    uint32_t error = HAL_UART_GetError(huart);
+    if (error & HAL_UART_ERROR_ORE) {
+      if (err_ore < UINT32_MAX) {
+        err_ore++;
+      }
+    }
+    if (error & HAL_UART_ERROR_NE) {
+      if (err_ne < UINT32_MAX) {
+        err_ne++;
+      }
+    }
+    if (error & HAL_UART_ERROR_FE) {
+      if (err_fe < UINT32_MAX) {
+        err_fe++;
+      }
+    }
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
+
     __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_NEF | UART_CLEAR_FEF);
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_buff, RX_BUFF_SIZE);
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_data, PACKET_SIZE);
     __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
   }
 }
